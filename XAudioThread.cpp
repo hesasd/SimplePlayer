@@ -1,22 +1,20 @@
+#include "fix_windows.h"
 #include "XAudioThread.h"
 #include "XAudioPlay.h"
 #include "XDecode.h"
 #include "XResample.h"
 #include <iostream>
 #include <memory>
-#include <mutex>
 #include <qdebug.h>
 
 extern "C"{
     #include <libavcodec/codec_par.h>
     #include <libavcodec/avcodec.h>
     #include <libavcodec/packet.h>
-
 }
 
 XAudioThread::XAudioThread()
 {
-    
 }
 
 XAudioThread::~XAudioThread()
@@ -25,35 +23,33 @@ XAudioThread::~XAudioThread()
 
 
 void XAudioThread::run() {
-    
+
     auto pcm = std::make_unique<unsigned char[]>(1024 * 1024 * 10);
     while (!isExit_) {
-        
+
         if(isPause_){
             msleep(5);
             continue;
         }
 
         AVPacket *pkt = Pop();
-        
+
         if(!pkt){
             msleep(1);
             continue;
         }
-        
+
         if(!decode_||!resample_||!ap_) {
             msleep(1);
             continue;
         }
 
-        std::unique_lock<std::mutex> lk(mtx_);
         bool re = decode_->Send(pkt);
         if(!re){
-            lk.unlock();
             msleep(1);
             continue;
         }
-        // 一次send 多次recv
+        // One send, multiple recv
         while(!isExit_){
             if(isPause_){
                 msleep(5);
@@ -62,15 +58,13 @@ void XAudioThread::run() {
 
             AVFrame *frame = decode_->Recv();
             if(!frame) break;
-            // 计算当前正在播放的音频时间戳
-            // 解码的时间戳减去缓冲未播放时间（微秒）
-            pts_ = frame->pts - ap_->GetNoPlayMs();
-            // 音频重采样
+
+            // Audio resample
             int size = resample_->Resample(frame,pcm.get());
             if(size<=0) break;
-            // 播放音频
+
+            // Play audio
             while(!isExit_){
-                // 缓冲未播完，空间不够
                 if(ap_->GetFree() < size){
                     msleep(1);
                     continue;
@@ -78,37 +72,49 @@ void XAudioThread::run() {
                 ap_->Play(pcm.get(),size);
                 break;
             }
+
+            // 当前实际播放位置（毫秒）= 已发送时间 - 缓冲中未播时间
+            // 使用原子读取保证跨线程一致性
+            pts_ = ap_->GetPlayPositionMs();
         }
-        lk.unlock();
-        cv_.notify_one(); // 通知生产者可以继续推数据
     }
 }
 
-bool XAudioThread::Open(AVCodecParameters *para,int sampleRate, int channels, QAudioFormat::SampleFormat sampleFormat,bool destroyPara)
+bool XAudioThread::Open(AVCodecParameters *para, int sampleRate, int channels, QAudioFormat::SampleFormat sampleFormat, bool destroyPara, AVRational timeBase)
 {
     if(!para) return false;
-    
-    // 先清理之前的状态
+
+    // Clear previous state first
     Clear();
     std::lock_guard<std::mutex> lk(mtx_);
-    pts_ = 0;
+    pts_.store(0);
     if(!decode_)
         decode_ = new XDecode();
     if(!resample_)
         resample_ = new XResample();
     if(!ap_)
         ap_ = XAudioPlay::Get();
-    
-    if(!decode_->Open(para,false)){
+
+    // Save para pointers for subsequent free
+    AVCodecParameters *para_for_decode = para;
+    AVCodecParameters *para_for_resample = para;
+
+    if(!decode_->Open(para_for_decode,false, timeBase)){
         std::cout << "XDecode open failed" << std::endl;
+        if(destroyPara)
+            avcodec_parameters_free(&para_for_decode);
         return false;
     }
-    if(!resample_->Open(para,false)){
+    if(!resample_->Open(para_for_resample,false)){
         std::cout << "XResample open failed" << std::endl;
+        if(destroyPara)
+            avcodec_parameters_free(&para_for_resample);
         return false;
     }
     if(!ap_->Open(sampleRate,channels,sampleFormat)){
         std::cout << "XAudioPlay open failed" << std::endl;
+        if(destroyPara)
+            avcodec_parameters_free(&para);
         return false;
     }
 
@@ -123,10 +129,9 @@ bool XAudioThread::Open(AVCodecParameters *para,int sampleRate, int channels, QA
 void XAudioThread::SetPause(bool isPause)
 {
     std::lock_guard<std::mutex> lk(mtx_);
-    
+
     XDecodeThread::SetPause(isPause);
     if(ap_){
         ap_->Pause(isPause);
     }
 }
-

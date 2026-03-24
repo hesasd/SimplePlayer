@@ -2,12 +2,11 @@
 
 #include "IVideoCall.h"
 #include "XVideoWidget.h"
+#include "MPMCQueue.h"
 #include <QThread>
 #include <atomic>
 #include <mutex>
 #include <QAudioSink>
-#include <queue>
-#include "XDecodeThread.h"
 
 class AVCodecParameters;
 class XDecode;
@@ -23,17 +22,17 @@ public:
     XDecodeThread();
     virtual ~XDecodeThread();
 
-    virtual void Push(AVPacket *pkt); // 阻塞
+    virtual void Push(AVPacket *pkt);
     virtual AVPacket *Pop();
     virtual void Clear();
     virtual void SetPause(bool isPause);
     std::atomic<bool> isExit_ = false;
 protected:
-    std::list<AVPacket*> packets_;
-    std::mutex mtx_;
+    MPMCQueue<AVPacket*> packets_;
     int maxList_ = 100; // 最大缓存个数限制
-    std::condition_variable cv_;
     XDecode *decode_ = nullptr;
     std::atomic<bool> isPause_ = false;
+public:
+    std::mutex mtx_; // 子类 run() 中保护音频设备操作等
 };
 

@@ -1,17 +1,20 @@
+#include "fix_windows.h"
 #include "XDemuxThread.h"
 #include "XDemux.h"
 #include "XVideoThread.h"
 #include "XAudioThread.h"
+#include <QAudioFormat>
 #include <iostream>
 #include <mutex>
 
 extern "C"{
     #include <libavcodec/packet.h>
+    #include <libavcodec/codec_par.h>
 }
 
 XDemuxThread::XDemuxThread()
 {
-    
+
 }
 
 XDemuxThread::~XDemuxThread()
@@ -28,7 +31,7 @@ XDemuxThread::~XDemuxThread()
         delete demux_;
     }
 
-    wait(); // 对象销毁在主线程，主线程等待子线程结束
+    wait();
 }
 
 void XDemuxThread::run()
@@ -38,16 +41,16 @@ void XDemuxThread::run()
             msleep(5);
             continue;
         }
-        
-        // 处理暂停逻辑
+
+        // Handle pause
         if(isPause_) {
             msleep(5);
             continue;
         }
 
         if(vt_&&at_){
-           vt_->synpts_ = at_->pts_;
-           pts_ = at_->pts_;
+           vt_->synpts_.store(at_->pts_.load());
+           pts_.store(at_->pts_.load());
         }
         std::unique_lock<std::mutex> lk(mtx_);
         AVPacket *pkt = demux_->Read();
@@ -57,13 +60,13 @@ void XDemuxThread::run()
             continue;
         }
         if(demux_->isVideo(pkt)){
-            // 视频
-            vt_->Push(pkt); 
+            // Video
+            vt_->Push(pkt);
         }else if(demux_->isAudio(pkt)){
-            // 音频
-            at_->Push(pkt);// 可能被阻塞
+            // Audio
+            at_->Push(pkt);
         }else {
-            av_packet_free(&pkt);  // 非音视频包直接释放
+            av_packet_free(&pkt);
         }
     }
 }
@@ -72,9 +75,9 @@ bool XDemuxThread::Open(const char *url,IVideoCall *call)
 {
     if(url==0 || url[0]==0){
         return false;
-    }    
-    
-    // 先关闭之前的资源
+    }
+
+    // Close previous resources first
     Clear();
     SetPause(false);
 
@@ -84,34 +87,44 @@ bool XDemuxThread::Open(const char *url,IVideoCall *call)
     }
     if(!vt_) vt_ = new XVideoThread();
     if(!at_) at_ = new XAudioThread();
-    
-    // 打开解封装（这部分不需要锁保护）
+
+    // Open demuxer
     if(!demux_->Open(url)){
         std::cout << "XDemuxThread::Open() failed" << std::endl;
         return false;
     }
     totalMs_ = demux_->totalMs_;
-    // 打开解码器和处理线程（这些操作也不应该在锁中进行）
-    if(!vt_->Open(demux_->CopyVPara(),call)){
+
+    // Open decoder and processing threads
+    AVCodecParameters *vpara = demux_->CopyVPara();
+    if(!vt_->Open(vpara, call, demux_->GetVTimeBase())){
         std::cout << "XVideoThread::Open() failed" << std::endl;
-        demux_->Close(); // 出错时清理
+        avcodec_parameters_free(&vpara);
+        demux_->Close();
         return false;
     }
-    if(!at_->Open(demux_->CopyAPara())){
+    avcodec_parameters_free(&vpara);
+
+    // destroyPara must be false: XAudioThread::Open(..., true) already frees para on success;
+    // XDemuxThread was also calling avcodec_parameters_free -> double-free / heap corruption.
+    AVCodecParameters *apara = demux_->CopyAPara();
+    if(!at_->Open(apara, 44100, 2, QAudioFormat::Int16, false, demux_->GetATimeBase())){
         std::cout << "XAudioThread::Open() failed" << std::endl;
-        demux_->Close(); // 出错时清理
+        avcodec_parameters_free(&apara);
+        demux_->Close();
         return false;
     }
+    avcodec_parameters_free(&apara);
 
     std::cout << "XDemuxThread::Open() success" << std::endl;
     return true;
 }
 
-// 只清理资源
+// Clear resources only
 void XDemuxThread::Clear()
 {
     std::lock_guard<std::mutex> lk(mtx_);
-    
+
     if(vt_) {
         vt_->Clear();
     }
@@ -135,45 +148,45 @@ void XDemuxThread::Start()
     vt_->start();
     at_->start();
 
-    // 启动当前线程
+    // Start this thread
     QThread::start();
-    
+
 }
 
-void XDemuxThread::SetPause(bool isPause) 
+void XDemuxThread::SetPause(bool isPause)
 {
     isPause_ = isPause;
     {
         std::lock_guard<std::mutex> lk(mtx_);
 
-        // 同步设置音频和视频线程的暂停状态
+        // Sync pause state for audio and video threads
         if(at_) at_->SetPause(isPause);
         if(vt_) vt_->SetPause(isPause);
     }
 
 }
 
-bool XDemuxThread::IsPaused() 
+bool XDemuxThread::IsPaused()
 {
     return isPause_;
 }
 
-void XDemuxThread::Seek(double pos) 
+void XDemuxThread::Seek(double pos)
 {
     if (!demux_) return;
-    
-    // 先暂停播放
+
+    // Pause playback first
     SetPause(true);
     std::cout << "seek start" << std::endl;
     Clear();
     std::cout << "seek pos:" << pos << std::endl;
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        // 执行实际的seek操作
+        // Execute actual seek operation
         demux_->Seek(pos);
     }
 
     std::cout << "seek end" << std::endl;
-    // 恢复之前的状态
+    // Resume previous state
     SetPause(false);
 }

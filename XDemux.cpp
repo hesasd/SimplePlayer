@@ -1,3 +1,4 @@
+#include "fix_windows.h"
 #include "XDemux.h"
 #include <mutex>
 #include <iostream>
@@ -17,15 +18,26 @@ extern "C" {
     #include <libswscale/swscale.h>
     #include <libavutil/pixfmt.h>
     #include <libswresample/swresample.h>
-    #include <libavutil/channel_layout.h> // 新增：声道布局相关
+    #include <libavutil/channel_layout.h>
 }
+
+// Windows console UTF-8 support
+#ifdef _WIN32
+#include <windows.h>
+static void InitConsoleUTF8() {
+    SetConsoleOutputCP(CP_UTF8);
+}
+#else
+static void InitConsoleUTF8() {}
+#endif
 
 XDemux::XDemux()
 {
+    InitConsoleUTF8();
     static bool isInit = true;
     std::lock_guard<std::mutex> initLock(mtx_);
     if(isInit){
-        // 初始化网络库
+        // Initialize network library
         avformat_network_init();
         isInit = false;
     }
@@ -33,131 +45,90 @@ XDemux::XDemux()
 
 XDemux::~XDemux()
 {
-    
+
 }
 bool XDemux::Open(const char *url)
 {
 
-    Close(); // 关闭可能留存的url
+    Close();
 
-    AVDictionary *opts = NULL; // 字典，用于存储参数设置
-    av_dict_set(&opts, "rtsp_transport", "tcp", 0); // 设置rtsp流以tcp协议打开
-    av_dict_set(&opts, "max_delay", "500", 0); // 设置网络最大延迟为500毫秒
-    
-    std::unique_lock<std::mutex> lk(mtx_); 
-    // 解封装初始化
+    AVDictionary *opts = NULL;
+    av_dict_set(&opts, "rtsp_transport", "tcp", 0);
+    av_dict_set(&opts, "max_delay", "500", 0);
+
+    std::unique_lock<std::mutex> lk(mtx_);
+    // Initialize demuxer
     int re = avformat_open_input(
-        &ic_, 
-        url, // 输入文件路径
-        0, // 0 表示自动选择解封器
-        &opts // 参数设置，比如rtsp的延时时间
+        &ic_,
+        url,
+        0,
+        &opts
     );
     if (!ic_) {
         lk.unlock();
         char buf[1024] = {0};
         av_strerror(re, buf, sizeof(buf)-1);
-        std::cout << "open input failed: " << buf << std::endl;
+        qDebug() << "open input failed:" << buf;
         return false;
     }
-    std::cout << "open input success" << std::endl;
+    qDebug() << "open input success";
 
-    // 获取流信息
+    // Get stream info
     re = avformat_find_stream_info(ic_, 0);
-    // 总时长 毫秒
     totalMs_ = ic_->duration / (AV_TIME_BASE / 1000);
-    std::cout << "totalMs:" << totalMs_ << std::endl;
-    // 打印流详细信息
+    qDebug() << "totalMs:" << totalMs_;
+    // Print stream details
     av_dump_format(ic_, 0, url, 0);
 
-    // 获取视频流
+    // Get video stream
     videoStream_ = av_find_best_stream(ic_, AVMEDIA_TYPE_VIDEO, -1, -1, NULL,0);
     if (videoStream_ >= 0) {
         AVStream *as = ic_->streams[videoStream_];
         width_ = as->codecpar->width;
         height_ = as->codecpar->height;
-        std::cout << "视频流信息" << std::endl;
-        std::cout << "width: " << as->codecpar->width << std::endl;
-        std::cout << "height: " << as->codecpar->height << std::endl;
-        std::cout << "format :" << as->codecpar->format << std::endl;
-        // 在 FFmpeg 的较新版本中，AVCodecParameters 结构体的成员名称发生了变化。channels 成员已经被替换为 ch_layout 结构体，这是为了支持更全面的声道布局信息。
-        std::cout << "codec_id: " << avcodec_get_name(as->codecpar->codec_id) << std::endl; 
-        // 帧率 fps, 分数转换
-        std::cout << "av_frame_rate: " << av_q2d(as->avg_frame_rate) << std::endl;
-  
-    
-        switch (as->codecpar->format) {
-            case AV_PIX_FMT_YUV420P:
-                std::cout << "pixel format name: AV_PIX_FMT_YUV420P" << std::endl;
-                break;
-            case AV_PIX_FMT_YUV422P:
-                std::cout << "pixel format name: AV_PIX_FMT_YUV422P" << std::endl;
-                break;
-            case AV_PIX_FMT_YUV444P:
-                std::cout << "pixel format name: AV_PIX_FMT_YUV444P" << std::endl;
-                break;
-            case AV_PIX_FMT_NV12:
-                std::cout << "pixel format name: AV_PIX_FMT_NV12" << std::endl;
-                break;
-            case AV_PIX_FMT_NV21:
-                std::cout << "pixel format name: AV_PIX_FMT_NV21" << std::endl;
-                break;
-            case AV_PIX_FMT_RGB24:
-                std::cout << "pixel format name: AV_PIX_FMT_RGB24" << std::endl;
-                break;
-            case AV_PIX_FMT_BGR24:
-                std::cout << "pixel format name: AV_PIX_FMT_BGR24" << std::endl;
-                break;
-            default:
-                std::cout << "pixel format name: Unknown or unsupported format" << std::endl;
-                break;
-        }
+        qDebug() << "Video - width:" << width_ << "height:" << height_;
+        qDebug() << "codec:" << avcodec_get_name(as->codecpar->codec_id);
+        qDebug() << "fps:" << av_q2d(as->avg_frame_rate);
     } else {
-        qDebug() << "未找到视频流";
+        qDebug() << "No video stream found";
     }
 
-    // 获取音频流
+    // Get audio stream
     audioStream_ = av_find_best_stream(ic_, AVMEDIA_TYPE_AUDIO, -1, -1, NULL,0);
     if (audioStream_ >= 0) {
         AVStream *as = ic_->streams[audioStream_];
-        qDebug() << "音频流信息";
-        std::cout << "sample_rate: " << as->codecpar->sample_rate << std::endl;
-        std::cout << "format: " << as->codecpar->format << std::endl; // 像素格式
-        // 在 FFmpeg 的较新版本中，AVCodecParameters 结构体的成员名称发生了变化。channels 成员已经被替换为 ch_layout 结构体，这是为了支持更全面的声道布局信息。
-        std::cout << "channel layout: " << as->codecpar->ch_layout.u.mask << std::endl;
-        std::cout << "number of channels: " << as->codecpar->ch_layout.nb_channels << std::endl;
-        // 获取解码器名称
-        std::cout << "codec_id: " << avcodec_get_name(as->codecpar->codec_id) << std::endl; 
-        // 一帧数据：单通道的样本数 fps = sample_rate / frame_size   样本率：每秒采集的样本数 帧大小：每帧的样本数
-        std::cout << "frame_size: " << as->codecpar->frame_size << std::endl;
+        qDebug() << "Audio - sample_rate:" << as->codecpar->sample_rate
+                 << "channels:" << as->codecpar->ch_layout.nb_channels
+                 << "codec:" << avcodec_get_name(as->codecpar->codec_id);
     } else {
-        qDebug() << "未找到音频流";
+        qDebug() << "No audio stream found";
     }
 
     return true;
 }
 
-// 空间需要调用者释放，释放AVPacket对象空间，和数据空间 av_packet_free
+// Space needs caller to free, free AVPacket object space and data space
 AVPacket* XDemux::Read()
 {
     std::lock_guard<std::mutex> lk(mtx_);
     if(!ic_) return nullptr;
-    AVPacket *pkt = av_packet_alloc(); // 分配一个AVPacket对象空间
-    int re = av_read_frame(ic_, pkt); // 申请缓冲区并读取一个包
-    if(re != 0) { 
+    AVPacket *pkt = av_packet_alloc();
+    int re = av_read_frame(ic_, pkt);
+    if(re != 0) {
         av_packet_free(&pkt);
         return nullptr;
     }
-    // pts转为毫秒
-    pkt->pts = pkt->pts * av_q2d(ic_->streams[pkt->stream_index]->time_base) * 1000;
-    // dts转为毫秒
-    pkt->dts = pkt->dts * av_q2d(ic_->streams[pkt->stream_index]->time_base) * 1000;
+    // Convert pts to milliseconds using stream's timebase
+    AVStream *st = ic_->streams[pkt->stream_index];
+    if (st->time_base.num > 0) {
+        pkt->pts = av_rescale_q(pkt->pts, st->time_base, {1, AV_TIME_BASE}) / 1000;
+        pkt->dts = av_rescale_q(pkt->dts, st->time_base, {1, AV_TIME_BASE}) / 1000;
+    }
 
-    qDebug() << "XDemux pkt->pts:" << pkt->pts << "pkt->dts:" << pkt->dts;
-    
     return pkt;
 }
 
-// 获取视频参数,返回的空间需要清理 avcodec_parameters_free
+// Get video parameters, returned space needs cleanup
 AVCodecParameters* XDemux::CopyVPara()
 {
     std::lock_guard<std::mutex> lk(mtx_);
@@ -180,8 +151,8 @@ AVCodecParameters* XDemux::CopyAPara()
     return pa;
 }
 
-// seek 位置 pos 0.0 ~ 1.0
-bool XDemux::Seek(double pos) // 不保证跳转到关键帧
+// Seek position pos 0.0 ~ 1.0
+bool XDemux::Seek(double pos)
 {
     if(!ic_)
         return false;
@@ -189,30 +160,28 @@ bool XDemux::Seek(double pos) // 不保证跳转到关键帧
     std::lock_guard<std::mutex> lk(mtx_);
 
     int seekPos = ic_->streams[videoStream_]->duration * pos;
-    
+
     int re = av_seek_frame(ic_, videoStream_, seekPos, AVSEEK_FLAG_BACKWARD|AVSEEK_FLAG_FRAME);
     if(re<0){
         qDebug() << "seek error";
         return false;
-    }    
+    }
 
-    // 是的，​**avformat_flush(ic_) 会清空 AVFormatContext 在 seek 之前的所有缓冲数据**，确保后续读取的数据来自 seek 后的新位置。
     avformat_flush(ic_);
 
     return true;
 }
 
-// 清理缓冲
+// Clear buffer
 void XDemux::Clear()
 {
     std::lock_guard<std::mutex> lk(mtx_);
     if(!ic_)
         return;
-    // 清理读取缓冲
     avformat_flush(ic_);
 }
 
-// 关闭ic
+// Close ic
 void XDemux::Close()
 {
     std::lock_guard<std::mutex> lk(mtx_);
@@ -235,6 +204,17 @@ double XDemux::GetVideoFPS()
 {
     if (ic_ == nullptr || videoStream_ < 0) return 0.0;
     AVStream *stream = ic_->streams[videoStream_];
-    // 计算帧率：av_q2d将AVRational（分数）转换为double
-    return av_q2d(stream->avg_frame_rate); 
+    return av_q2d(stream->avg_frame_rate);
+}
+
+AVRational XDemux::GetVTimeBase() const
+{
+    if (ic_ == nullptr || videoStream_ < 0) return {1, 1000};
+    return ic_->streams[videoStream_]->time_base;
+}
+
+AVRational XDemux::GetATimeBase() const
+{
+    if (ic_ == nullptr || audioStream_ < 0) return {1, 1000};
+    return ic_->streams[audioStream_]->time_base;
 }

@@ -1,3 +1,4 @@
+#include "fix_windows.h"
 #include "widget.h"
 #include "XVideoWidget.h"
 #include <QVBoxLayout>  // 用于布局管理
@@ -151,7 +152,7 @@ void Widget::timerEvent(QTimerEvent *e){
     if(isSliderPressed) return;
     long long total = dt->totalMs_;
     if(total > 0){
-        double pos = (double)dt->pts_ / (double)total;
+        double pos = (double)dt->pts_.load() / (double)total;
         // 确保进度条值在合理范围内，当播放结束时能到达末尾
         int sliderValue = pos * 1000;
         if (sliderValue > 1000) sliderValue = 1000;

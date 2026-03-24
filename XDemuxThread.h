@@ -29,7 +29,7 @@ public:
 
     void Seek(double pos);
     
-    long long pts_ = 0;
+    std::atomic<long long> pts_ = 0;
     long long totalMs_ = 0;
 private:
     XDemux *demux_ = nullptr;

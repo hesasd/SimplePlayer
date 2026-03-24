@@ -2,9 +2,11 @@
 
 #include <mutex>
 
-class AVFormatContext;
-class AVPacket;
-class AVCodecParameters;
+extern "C" {
+#include <libavformat/avformat.h>
+#include <libavcodec/codec_par.h>
+#include <libavutil/rational.h>
+}
 
 /*
     解封装类 XDemux
@@ -40,6 +42,10 @@ public:
 
     // 同步
     double GetVideoFPS();
+
+    // 获取流时间基（用于解码器 PTS 转换）
+    AVRational GetVTimeBase() const;
+    AVRational GetATimeBase() const;
 
     int totalMs_ = 0;
     int width_ = 0;

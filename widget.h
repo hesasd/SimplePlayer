@@ -1,6 +1,8 @@
 #ifndef WIDGET_H
 #define WIDGET_H
 
+#include "fix_windows.h"
+
 #include <QWidget>
 #include "XDemux.h"
 #include "XVideoWidget.h"

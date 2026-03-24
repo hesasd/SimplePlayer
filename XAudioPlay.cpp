@@ -1,3 +1,4 @@
+#include "fix_windows.h"
 #include "XAudioPlay.h"
 #include <QDebug>
 #include <iostream>
@@ -20,24 +21,22 @@ XAudioPlay* XAudioPlay::Get()
     return &ap;
 }
 
-// 初始化设备和格式
-bool XAudioPlay::Open(int sampleRate, int channels, QAudioFormat::SampleFormat sampleFormat) 
+// Initialize device and format
+bool XAudioPlay::Open(int sampleRate, int channels, QAudioFormat::SampleFormat sampleFormat)
 {
     if(is_initialized_){
         Stop();
     }
-    
-    // 1. 设置音频格式
+
+    // Set audio format
     format_.setSampleRate(sampleRate);
     format_.setChannelCount(channels);
     format_.setSampleFormat(sampleFormat);
 
-    // 2. 检查设备支持
+    // Check device support
     device_ = QMediaDevices::defaultAudioOutput();
     if (!device_.isFormatSupported(format_)) {
-        // format_ = device_.preferredFormat();
-        // qWarning() << "格式不支持，已切换为设备推荐格式";
-        qWarning() << "格式不支持";
+        qWarning() << "Format not supported";
         return false;
     }
 
@@ -50,22 +49,22 @@ bool XAudioPlay::Open(int sampleRate, int channels, QAudioFormat::SampleFormat s
 
 void XAudioPlay::InitSink()
 {
-     // 3. 提前创建 QAudioSink 和 QIODevice
-    if (!audio_sink_) { // audio_sink_ 必须在播放线程创建
+     // Create QAudioSink and QIODevice in advance
+    if (!audio_sink_) {
         audio_sink_ = new QAudioSink(device_, format_);
-        audio_io_ = audio_sink_->start();  // 初始化音频设备
+        audio_io_ = audio_sink_->start();
         if (!audio_io_) {
-            qCritical() << "无法初始化音频设备";
+            qCritical() << "Cannot initialize audio device";
             Stop();
         }
     }
 }
 
-// 在外部判断足够写入才写入
+// Caller must ensure enough space before writing
 bool XAudioPlay::Play(unsigned char *data, int len) {
 
     if (!is_initialized_) {
-        qWarning() << "未初始化或初始化失败，请先调用 Init()";
+        qWarning() << "Not initialized, please call Init() first";
         return false;
     }
 
@@ -77,13 +76,14 @@ bool XAudioPlay::Play(unsigned char *data, int len) {
 
     std::lock_guard<std::mutex> lk(mtx_);
 
-    // 通过QIODevice写入数据
+    // Write data through QIODevice
     if (audio_io_ && audio_sink_->state() != QAudio::StoppedState) {
         qint64 written = audio_io_->write(reinterpret_cast<const char*>(data), len);
         if (written != len) {
             qWarning() << "Failed to write all data (expected:" << len << "actual:" << written << ")";
             return false;
         }
+        totalBytesSent_ += len;
     }
 
     return true;
@@ -92,27 +92,21 @@ bool XAudioPlay::Play(unsigned char *data, int len) {
 void XAudioPlay::Stop() {
     std::lock_guard<std::mutex> lk(mtx_);
 
-    // 如果音频正在播放，先停止播放
     if (audio_sink_) {
-        // 先停止音频播放
         audio_sink_->stop();
-        
-        // 清空缓冲区中的数据（如果可能）
+
         if (audio_io_) {
-            // 尝试丢弃缓冲区中的数据
             audio_io_->reset();
         }
-        
-        // 删除音频设备对象
+
         delete audio_sink_;
         audio_sink_ = nullptr;
         audio_io_ = nullptr;
     }
-    
-    // 重置初始化状态
+
     is_initialized_ = false;
-    
-    // 清空格式和设备信息
+    totalBytesSent_ = 0;
+
     format_ = QAudioFormat();
     device_ = QAudioDevice();
 }
@@ -122,10 +116,8 @@ void XAudioPlay::Pause(bool isPause)
     std::lock_guard<std::mutex> lk(mtx_);
     if (audio_sink_) {
         if (isPause) {
-            // 暂停音频播放但不清空缓冲区
             audio_sink_->suspend();
         } else {
-            // 恢复音频播放
             audio_sink_->resume();
         }
     }
@@ -152,24 +144,34 @@ int XAudioPlay::GetFree()
     return audio_sink_->bytesFree();
 }
 
-long long XAudioPlay::GetNoPlayMs() {
+long long XAudioPlay::GetNoPlayMs() const {
     std::lock_guard<std::mutex> lk(mtx_);
     if (!audio_sink_ || !is_initialized_) return 0;
 
-    // 1. 计算未播放的字节数（已使用的缓冲区大小）
+    // 未播放字节数（缓冲中的数据量）
     int unplayed_bytes = audio_sink_->bufferSize() - audio_sink_->bytesFree();
-    // 防止缓冲区未使用时出现负数（理论上不会，但保险）
     if (unplayed_bytes < 0) unplayed_bytes = 0;
-    qDebug() << "unplayed_bytes: " << unplayed_bytes;
 
-    // 2. 计算每秒字节数（修正核心公式）
-    double bytes_per_second = format_.sampleRate() * format_.channelCount() * format_.bytesPerSample();
-    if (bytes_per_second <= 0) return 0; // 避免除零
-    qDebug() << "bytes_per_second: " << bytes_per_second;
+    double bytes_per_second = static_cast<double>(format_.sampleRate())
+                              * format_.channelCount()
+                              * format_.bytesPerSample();
+    if (bytes_per_second <= 0) return 0;
 
-    // 3. 转换为毫秒
-    double unplayed_seconds = unplayed_bytes / bytes_per_second;
-    long long unplayed_us = static_cast<long long>(unplayed_seconds * 1e3);
+    return static_cast<long long>(unplayed_bytes / bytes_per_second * 1000);
+}
 
-    return unplayed_us;
+long long XAudioPlay::GetPlayPtsMs() const {
+    // 已发送字节数 / 每秒字节数 = 已发送秒数 * 1000
+    double bytes_per_second = static_cast<double>(format_.sampleRate())
+                              * format_.channelCount()
+                              * format_.bytesPerSample();
+    if (bytes_per_second <= 0) return 0;
+    return static_cast<long long>(totalBytesSent_.load() / bytes_per_second * 1000);
+}
+
+long long XAudioPlay::GetPlayPositionMs() const {
+    // 实际播放位置 = 已发送时间 - 缓冲中未播的时间
+    long long played_ms = GetPlayPtsMs();
+    long long buffered_ms = GetNoPlayMs();
+    return played_ms - buffered_ms;
 }

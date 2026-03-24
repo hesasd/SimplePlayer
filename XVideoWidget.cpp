@@ -1,40 +1,37 @@
-#include "xvideowidget.h"
+#include "fix_windows.h"
+#include "XVideoWidget.h"
 
 #include <QOpenGLShaderProgram>
+#include <QOpenGLContext>
+#include <QMetaObject>
 #include <algorithm>
 #include <cstdio>
-#include <mutex>
-#include <ostream>
 #include <qdebug.h>
-#include <qobjectdefs.h>
-#include <qopenglext.h>
-#include <iostream>
-#include <QTimer>
-#include <QWidget>
-#include <libavutil/frame.h>
 
+extern "C" {
+#include <libavutil/frame.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/pixfmt.h>
+}
 
 // 自动加双引号
 #define GET_STR(x) #x
 #define A_VER 3
 #define T_VER 4
 
-FILE *fp = NULL; // 文件入口
-
-
-// 顶点shader
+// 顶点 shader
 const char* vString = GET_STR(
-    attribute vec4 vertexIn;    // 输入：顶点坐标（XYZW）
-    attribute vec2 textureIn;   // 输入：纹理坐标（UV）
-    varying vec2 textureOut;    // 输出：传递给片段着色器的纹理坐标。会自动插值
+    attribute vec4 vertexIn;
+    attribute vec2 textureIn;
+    varying vec2 textureOut;
 
     void main() {
-        gl_Position = vertexIn; // 直接使用顶点坐标（无变换）
-        textureOut = textureIn; // 传递纹理坐标
+        gl_Position = vertexIn;
+        textureOut = textureIn;
     }
 );
 
-// 片元shader - 使用标准BT.601 Full Range (PC Range) 转换
+// 片元 shader — BT.601 Full Range YUV→RGB（与 CPU 路径完全相同，shader 无感知数据来源）
 const char* tString = GET_STR(
     varying highp vec2 textureOut;
     uniform sampler2D tex_y;
@@ -45,250 +42,326 @@ const char* tString = GET_STR(
         float y = texture2D(tex_y, textureOut).r;
         float u = texture2D(tex_u, textureOut).r;
         float v = texture2D(tex_v, textureOut).r;
-        
-        // Full Range (PC Range) BT.601
-        // Y: 0-255, UV: 0-255
+
         y = 1.164 * (y - 0.0625);
         u = u - 0.5;
         v = v - 0.5;
-        
+
         float r = y + 1.596 * v;
         float g = y - 0.391 * u - 0.813 * v;
         float b = y + 2.018 * u;
-        
+
         gl_FragColor = vec4(r, g, b, 1.0);
     }
 );
-XVideoWidget::XVideoWidget(QWidget *parent) : QOpenGLWidget(parent)
+
+XVideoWidget::XVideoWidget(QWidget *parent)
+    : QOpenGLWidget(parent)
 {
-    // 初始化 program_ 指针
     program_ = new QOpenGLShaderProgram(this);
 }
 
 XVideoWidget::~XVideoWidget()
 {
-
+    makeCurrent();
+    cuda_gl_.UnregisterTextures();
+    if (tex_y_) glDeleteTextures(1, &tex_y_);
+    if (tex_u_) glDeleteTextures(1, &tex_u_);
+    if (tex_v_) glDeleteTextures(1, &tex_v_);
+    delete render_timer_;
+    doneCurrent();
 }
 
-
-// 初始化材质内存与材质原始宽高，每次渲染时从文件读入材质
 void XVideoWidget::Init(int width, int height)
 {
     std::lock_guard<std::mutex> lk(mtx_);
+    if (width_ == width && height_ == height && tex_y_ != 0)
+        return;
 
-    this->width_ = width;
-    this->height_ = height;
+    width_ = width;
+    height_ = height;
 
-    for(int i = 0; i < 3; i++){
-        if(datas[i]){
-            delete datas[i];
+    frame_queue_.Clear();
+    delete render_frame_;
+    render_frame_ = nullptr;
+
+    // 尺寸变化：重建 OpenGL 纹理
+    if (width_ > 0 && height_ > 0) {
+        makeCurrent();
+        if (isValid()) {
+            initializeOpenGLFunctions();
+            if (tex_y_) {
+                glDeleteTextures(1, &tex_y_);
+                glDeleteTextures(1, &tex_u_);
+                glDeleteTextures(1, &tex_v_);
+            }
+            glGenTextures(1, &tex_y_);
+            glGenTextures(1, &tex_u_);
+            glGenTextures(1, &tex_v_);
+
+            // 若 CUDA 可用，重新注册纹理
+            if (cuda_gl_.IsAvailable()) {
+                cuda_gl_.UnregisterTextures();
+                cuda_gl_.RegisterTextures(tex_y_, tex_u_, tex_v_, width_, height_);
+                cuda_tex_registered_ = true;
+                qDebug("XVideoWidget::Init: CUDA textures re-registered for %dx%d", width_, height_);
+            }
         }
+        doneCurrent();
+    } else if (tex_y_) {
+        makeCurrent();
+        if (isValid()) {
+            glDeleteTextures(1, &tex_y_);
+            glDeleteTextures(1, &tex_u_);
+            glDeleteTextures(1, &tex_v_);
+        }
+        tex_y_ = tex_u_ = tex_v_ = 0;
+        doneCurrent();
     }
-    // 材质的内存空间。宽高是文件的原始宽高
-    datas[0] = new unsigned char[width_ * height_];
-    datas[1] = new unsigned char[width_ * height_ / 4];
-    datas[2] = new unsigned char[width_ * height_ / 4];
-    
-    if(texs[0])
-    {
-        glDeleteTextures(3, texs);
-    }
-    // 创建材质索引
-    glGenTextures(3, texs); // 创建3个材质
-    
-    // Y
-    glBindTexture(GL_TEXTURE_2D,texs[0]);
-    // 放大缩小过滤，线性插值。GL_NEAREST(效率高，但马赛克严重)
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    // 创建材质空间
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RED, width_, height_, 0, GL_RED, GL_UNSIGNED_BYTE, 0);
-
-    // U
-    glBindTexture(GL_TEXTURE_2D,texs[1]);
-    // 放大缩小过滤，线性插值
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    // 创建材质空间
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RED, width_/2, height_/2, 0, GL_RED, GL_UNSIGNED_BYTE, 0);
-    
-    // V
-    glBindTexture(GL_TEXTURE_2D,texs[2]);
-    // 放大缩小过滤，线性插值
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    // 创建材质空间
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RED, width_/2, height_/2, 0, GL_RED, GL_UNSIGNED_BYTE, 0);
-    
 }
 
-// 将帧读入材质内存,绘制// 将帧读入材质内存,绘制
 void XVideoWidget::Repaint(AVFrame *frame)
 {
-    std::lock_guard<std::mutex> lk(mtx_);
-    // 容错，保证尺寸正确。保证是视频帧
-    if(!datas[0] || this->width_*height_ == 0 || frame->width != width_ || frame->height != height_){
-        return;
+    if (!frame) return;
+
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (width_ <= 0 || height_ <= 0) {
+            av_frame_free(&frame);
+            return;
+        }
     }
 
-    // 检查像素格式是否为YUV420P
-    if (frame->format != AV_PIX_FMT_YUV420P) {
-        qDebug() << "Warning: Frame format is not YUV420P:" << frame->format;
-        // 这里应该添加格式转换代码，或者直接返回
-        return;
+    XVideoFrame *vf = new XVideoFrame(frame, 0);
+    frame_queue_.Push(vf);
+    QMetaObject::invokeMethod(this, "onFrameReady", Qt::QueuedConnection);
+}
+
+// ============================================================
+// 零拷贝路径：XVideoThread 解码线程直接推送 CUDA XVideoFrame
+// ============================================================
+void XVideoWidget::RepaintCuda(XVideoFrame *frame)
+{
+    if (!frame) return;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (width_ <= 0 || height_ <= 0) {
+            delete frame;
+            return;
+        }
     }
 
-    // 更安全的数据复制方式，考虑linesize
-    // Y平面 - 使用实际的linesize而不是width
-    for (int i = 0; i < height_; i++) {
-        memcpy(datas[0] + i * width_, 
-               frame->data[0] + i * frame->linesize[0], 
-               width_);
-    }
-    
-    // U平面 - 注意宽度和高度都是原来的一半
-    for (int i = 0; i < height_/2; i++) {
-        memcpy(datas[1] + i * (width_/2), 
-               frame->data[1] + i * frame->linesize[1], 
-               width_/2);
-    }
-    
-    // V平面 - 注意宽度和高度都是原来的一半
-    for (int i = 0; i < height_/2; i++) {
-        memcpy(datas[2] + i * (width_/2), 
-               frame->data[2] + i * frame->linesize[2], 
-               width_/2);
-    }
-    
-    // 刷新显示
+    frame_queue_.Push(frame);
+    QMetaObject::invokeMethod(this, "onFrameReady", Qt::QueuedConnection);
+}
+
+void XVideoWidget::onFrameReady()
+{
     update();
 }
+
 void XVideoWidget::initializeGL()
 {
-    std::lock_guard<std::mutex> lk(mtx_);    
     initializeOpenGLFunctions();
-    // 设置清屏颜色
-    glClearColor(0.2f, 0.2f, 0.2f, 1.0f);
 
-    // 使用立即模式CPU直接传递顶点和材质坐标，不先缓存到显存
-    static const GLfloat verts[] = { // 顶点
+    // --- CUDA / OpenGL 零拷贝初始化（必须在 GL context 激活时执行）---
+    if (cuda_gl_.Init()) {
+        qDebug("CUDA-OpenGL interop: initialized successfully");
+        // 如果纹理已存在则注册；否则等 Init() 回调时再注册
+        if (tex_y_ != 0 && width_ > 0 && height_ > 0) {
+            if (cuda_gl_.RegisterTextures(tex_y_, tex_u_, tex_v_, width_, height_)) {
+                cuda_tex_registered_ = true;
+                qDebug("CUDA-OpenGL: textures registered at initializeGL");
+            }
+        }
+    } else {
+        qDebug("CUDA-OpenGL interop: unavailable — will use CPU upload path");
+    }
+
+    // 垂直同步（由 Qt 内部 swapInterval 控制）
+    glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
+
+    // 顶点 / 纹理坐标
+    static const GLfloat verts[] = {
         -1.0f, -1.0f,
          1.0f, -1.0f,
         -1.0f,  1.0f,
          1.0f,  1.0f,
     };
-    static const GLfloat texCoords[] = { // 材质
+    static const GLfloat texCoords[] = {
         0.0f, 1.0f,
         1.0f, 1.0f,
         0.0f, 0.0f,
         1.0f, 0.0f,
     };
 
-    qDebug() << "材质数组";
-    // 顶点属性
     glVertexAttribPointer(A_VER, 2, GL_FLOAT, 0, 0, verts);
     glEnableVertexAttribArray(A_VER);
-    
-    // 材质属性
+
     glVertexAttribPointer(T_VER, 2, GL_FLOAT, 0, 0, texCoords);
     glEnableVertexAttribArray(T_VER);
 
-    // 加载 shader
-    if (!program_->addShaderFromSourceCode(QOpenGLShader::Vertex, vString)) {
-        qDebug() << "Vertex shader error:" << program_->log();
+    // Shader
+    program_->addShaderFromSourceCode(QOpenGLShader::Vertex, vString);
+    program_->addShaderFromSourceCode(QOpenGLShader::Fragment, tString);
+
+    program_->bindAttributeLocation("vertexIn",   A_VER);
+    program_->bindAttributeLocation("textureIn",  T_VER);
+
+    if (!program_->link()) {
+        qCritical() << "Shader program link failed:" << program_->log();
     }
-    if (!program_->addShaderFromSourceCode(QOpenGLShader::Fragment, tString)) {
-        qDebug() << "Fragment shader error:" << program_->log();
+    program_->bind();
+
+    uni_tex_y_ = program_->uniformLocation("tex_y");
+    uni_tex_u_ = program_->uniformLocation("tex_u");
+    uni_tex_v_ = program_->uniformLocation("tex_v");
+
+    render_timer_ = new QElapsedTimer();
+    render_timer_->start();
+    render_frame_count_ = 0;
+
+    // 生成 3 个 YUV 纹理（若 Open 已在 Init 里建过纹理则复用）
+    if (tex_y_ == 0) {
+        glGenTextures(1, &tex_y_);
+        glGenTextures(1, &tex_u_);
+        glGenTextures(1, &tex_v_);
     }
-    // 关联shader变量与顶点属性索引。顶点着色器会从各个顶点属性索引中取1个顶点数据作为一组属性执行一次顶点着色器
-    program_->bindAttributeLocation("vertexIn", A_VER);
-    program_->bindAttributeLocation("textureIn", T_VER);
-
-    // 编译并绑定 shader 程序
-    qDebug() << "program_->link() =" << program_->link();
-    qDebug() << "program_->bind() =" << program_->bind();
-
-    // 获取shader材质索引
-    unis[0] = program_->uniformLocation("tex_y");
-    unis[1] = program_->uniformLocation("tex_u");
-    unis[2] = program_->uniformLocation("tex_v");
-
-//     fp = fopen("out240x128.yuv", "rb");
-//     if (fp == NULL) {
-//         qDebug() << "open file error";
-//         return;
-//     }
-
-//     // 启动定时器
-//     QTimer *timer = new QTimer(this);
-//     // QOverload<>::of 是 Qt 提供的一个用于解决 C++ 函数重载时信号与槽连接歧义问题的工具。它属于 QOverload 模板类的一部分，帮助开发者在使用 Qt 5 风格的信号与槽连接（即基于函数指针的方式）时，明确指定要连接的具体重载函数版本。
-//     connect(timer, &QTimer::timeout, this, QOverload<>::of(&XVideoWidget::update));
-//     timer->start(1000 / 30);
 }
 
-// 刷新显示
+// ============================================================
+// paintGL — 核心渲染函数
+//   优先 CUDA 零拷贝路径：XCudaGL::UploadFromCuda（GPU→GPU）
+//   回退 CPU 路径：glTexImage2D（CPU→GPU 单次上传，带 linesize 处理）
+// ============================================================
 void XVideoWidget::paintGL()
 {
-    // 多线程init删除创建和访问会有冲突
-    std::lock_guard<std::mutex> lk(mtx_);
+    // 首次 expose 时补建纹理
+    if (width_ > 0 && height_ > 0 && tex_y_ == 0 && isValid()) {
+        initializeOpenGLFunctions();
+        glGenTextures(1, &tex_y_);
+        glGenTextures(1, &tex_u_);
+        glGenTextures(1, &tex_v_);
+        if (cuda_gl_.IsAvailable() && !cuda_tex_registered_) {
+            cuda_gl_.RegisterTextures(tex_y_, tex_u_, tex_v_, width_, height_);
+            cuda_tex_registered_ = true;
+        }
+    }
 
-    // // 读到文件末尾则重置
-    // if(feof(fp)) {
-    //     if(fseek(fp, 0, SEEK_SET) != 0) {
-    //         qDebug() << "Failed to rewind YUV file";
-    //         return;
-    //     }
-    // }
+    // Render FPS 统计
+    if (render_timer_) {
+        render_frame_count_++;
+        qint64 elapsed = render_timer_->elapsed();
+        if (elapsed >= 1000) {
+            double fps = render_frame_count_ * 1000.0 / elapsed;
+            qDebug() << "[Render FPS]" << fps
+                     << "frames:" << render_frame_count_
+                     << "queue:" << frame_queue_.Size();
+            render_frame_count_ = 0;
+            render_timer_->restart();
+        }
+    }
 
-    // 文件读取
-    // 添加读取检查
-    // if(fread(datas[0], 1, width_ * height_, fp) != width_ * height_) {
-    //     qDebug() << "Y data read failed";
-    //     return;
-    // }
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, texs[0]); // 0层绑定到材质
-    // 修改材质内容（复制内存内容到显存）
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width_, height_, GL_RED, GL_UNSIGNED_BYTE, datas[0]);
-    // 与shader uni变量关联
-    glUniform1i(unis[0],0);
+    // 取最新帧（跳帧策略，只显示最新）
+    XVideoFrame *frame = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        frame = frame_queue_.Pop();
+        if (frame) {
+            delete render_frame_;
+            render_frame_ = frame;
+        }
+    }
 
-    // Y
-    // if(fread(datas[1], 1, width_/2 * height_/2, fp) !=  width_/2 * height_/2) {
-    //     qDebug() << "U data read failed";
-    //     return;
-    // }
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, texs[1]); // 1层绑定到材质
-    // 修改材质内容（复制内存内容到显存）
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width_/2, height_/2, GL_RED, GL_UNSIGNED_BYTE, datas[1]);
-    // 与shader uni变量关联
-    glUniform1i(unis[1],1);
+    XVideoFrame *vf = render_frame_;
+    if (!vf || tex_y_ == 0) {
+        glClear(GL_COLOR_BUFFER_BIT);
+        return;
+    }
 
-    // V
-    // if(fread(datas[2], 1, width_/2 * height_/2, fp) !=  width_/2 * height_/2) {
-    //     qDebug() << "V data read failed";
-    //     return;
-    // }
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, texs[2]); // 2层绑定到材质
-    // 修改材质内容（复制内存内容到显存）
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width_/2, height_/2, GL_RED, GL_UNSIGNED_BYTE, datas[2]);
-    // 与shader uni变量关联
-    glUniform1i(unis[2],2);
+    // ========================================================
+    // 零拷贝 CUDA 路径：GPU VRAM copy，无需 CPU 拷贝
+    // ========================================================
+    if (vf->is_cuda() && cuda_tex_registered_) {
+        bool ok = cuda_gl_.UploadFromCuda(
+            vf->cuda_y_, vf->cuda_uv_,
+            vf->pitch_y_, vf->pitch_uv_,
+            vf->width_, vf->height_
+        );
+        if (ok) {
+            qDebug() << "[ZeroCopy] CUDA→GL uploaded OK"
+                     << vf->width_ << "x" << vf->height_;
+        } else {
+            qWarning() << "[ZeroCopy] CUDA→GL upload FAILED, dropping frame";
+            glClear(GL_COLOR_BUFFER_BIT);
+            return;
+        }
 
+    // ========================================================
+    // CPU 回退路径：glTexImage2D 上传 YUV420P 软件帧
+    // ========================================================
+    } else if (vf->frame_) {
+        AVFrame *avframe = vf->frame_;
+        if (avframe->format != AV_PIX_FMT_YUV420P &&
+            avframe->format != AV_PIX_FMT_YUVJ420P) {
+            qWarning() << "paintGL: expected YUV420P/J420P, got" << avframe->format;
+            glClear(GL_COLOR_BUFFER_BIT);
+            return;
+        }
+
+        program_->bind();
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+        // Y plane
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex_y_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, avframe->linesize[0]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RED,
+                     avframe->width, avframe->height, 0,
+                     GL_RED, GL_UNSIGNED_BYTE, avframe->data[0]);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glUniform1i(uni_tex_y_, 0);
+
+        const int cw = avframe->width / 2;
+        const int ch = avframe->height / 2;
+
+        // U plane
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, tex_u_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, avframe->linesize[1]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RED,
+                     cw, ch, 0,
+                     GL_RED, GL_UNSIGNED_BYTE, avframe->data[1]);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glUniform1i(uni_tex_u_, 1);
+
+        // V plane
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, tex_v_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, avframe->linesize[2]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RED,
+                     cw, ch, 0,
+                     GL_RED, GL_UNSIGNED_BYTE, avframe->data[2]);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glUniform1i(uni_tex_v_, 2);
+    } else {
+        glClear(GL_COLOR_BUFFER_BIT);
+        return;
+    }
+
+    // 绘制（全路径共用 shader）
+    program_->bind();
+    glClear(GL_COLOR_BUFFER_BIT);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-    qDebug() << "paintGL()";
-
 }
+
 void XVideoWidget::resizeGL(int w, int h)
 {
-
-    std::lock_guard<std::mutex> lk(mtx_);
-
-    // 设置视口
     glViewport(0, 0, w, h);
-
-    qDebug() << "resizeGL()";
 }

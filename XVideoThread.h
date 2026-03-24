@@ -1,36 +1,36 @@
 #pragma once
 
 #include "IVideoCall.h"
-#include "XVideoWidget.h"
-#include <QThread>
-#include <atomic>
-#include <cstdint>
-#include <list>
-#include <mutex>
-#include <QAudioSink>
-#include <queue>
 #include "XDecodeThread.h"
+#include "XDecodeCuda.h"
+#include "XVideoFrame.h"
+#include <cstdint>
+#include <atomic>
+#include <QElapsedTimer>
+
+extern "C" {
+#include <libavcodec/packet.h>
+#include <libavutil/rational.h>
+}
 
 class AVCodecParameters;
-class XDecode;
-class XResample;
-class XAudioPlay;
 class AVPacket;
 
 // 视频解码播放线程
-// 负责视频解码，播放
-class XVideoThread : public XDecodeThread 
-{ 
+// 支持 CUDA 零拷贝路径：cuvid → CUDA VRAM → OpenGL VRAM → 显示
+class XVideoThread : public XDecodeThread
+{
 public:
     XVideoThread();
-    virtual ~XVideoThread();
+    ~XVideoThread() override; // 防止 base 析构二次 delete
 
     void run() override;
-    // 打开，不管是否成功都清理para。设置输出参数
-    bool Open(AVCodecParameters *para,IVideoCall *call);
-    int64_t synpts_ = 0;
-protected:
+    bool Open(AVCodecParameters *para, IVideoCall *call, AVRational timeBase = {1, 1000});
+
+    std::atomic<long long> synpts_ = 0;
     IVideoCall *call_ = nullptr;
-    std::condition_variable cv_;
-    // 同步时间由外部传入
+    QElapsedTimer frame_timer_;
+
+private:
+    XDecodeCuda *decode_cuda_ = nullptr;
 };
