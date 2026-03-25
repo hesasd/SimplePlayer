@@ -145,7 +145,7 @@ void Widget::SliderMoved(int value)
     if (isSliderPressed) {
         // 可以在这里添加拖动时的预览功能
     }
-    std::cout << "SliderMoved:" << value << std::endl;
+    // std::cout << "SliderMoved:" << value << std::endl;
 }
 
 void Widget::timerEvent(QTimerEvent *e){

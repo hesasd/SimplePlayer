@@ -99,12 +99,14 @@ void XVideoWidget::Init(int width, int height)
             glGenTextures(1, &tex_u_);
             glGenTextures(1, &tex_v_);
 
+            // 初始化纹理存储（一次分配，每帧更新）
+            initTextures();
+
             // 若 CUDA 可用，重新注册纹理
             if (cuda_gl_.IsAvailable()) {
                 cuda_gl_.UnregisterTextures();
                 cuda_gl_.RegisterTextures(tex_y_, tex_u_, tex_v_, width_, height_);
                 cuda_tex_registered_ = true;
-                qDebug("XVideoWidget::Init: CUDA textures re-registered for %dx%d", width_, height_);
             }
         }
         doneCurrent();
@@ -158,6 +160,37 @@ void XVideoWidget::RepaintCuda(XVideoFrame *frame)
 void XVideoWidget::onFrameReady()
 {
     update();
+}
+
+void XVideoWidget::initTextures()
+{
+    if (!tex_y_ || width_ <= 0 || height_ <= 0) return;
+
+    const int cw = width_ / 2;
+    const int ch = height_ / 2;
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+    // Y plane
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex_y_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RED, width_, height_, 0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
+
+    // U plane
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex_u_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RED, cw, ch, 0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
+
+    // V plane
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, tex_v_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RED, cw, ch, 0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
 }
 
 void XVideoWidget::initializeGL()
@@ -221,12 +254,14 @@ void XVideoWidget::initializeGL()
     render_timer_->start();
     render_frame_count_ = 0;
 
-    // 生成 3 个 YUV 纹理（若 Open 已在 Init 里建过纹理则复用）
+    // 生成 3 个 YUV 纹理并初始化存储
     if (tex_y_ == 0) {
         glGenTextures(1, &tex_y_);
         glGenTextures(1, &tex_u_);
         glGenTextures(1, &tex_v_);
     }
+    // 初始化纹理存储（分配 GPU 内存）
+    initTextures();
 }
 
 // ============================================================
@@ -248,15 +283,15 @@ void XVideoWidget::paintGL()
         }
     }
 
-    // Render FPS 统计
+    // Render FPS 统计（每 30 帧打印一次，避免频繁输出影响性能）
     if (render_timer_) {
         render_frame_count_++;
-        qint64 elapsed = render_timer_->elapsed();
-        if (elapsed >= 1000) {
-            double fps = render_frame_count_ * 1000.0 / elapsed;
-            qDebug() << "[Render FPS]" << fps
-                     << "frames:" << render_frame_count_
-                     << "queue:" << frame_queue_.Size();
+        if (render_frame_count_ >= 30) {
+            qint64 elapsed = render_timer_->elapsed();
+            if (elapsed > 0) {
+                double fps = render_frame_count_ * 1000.0 / elapsed;
+                qDebug() << "[Render FPS]" << fps << "frames:" << render_frame_count_;
+            }
             render_frame_count_ = 0;
             render_timer_->restart();
         }
@@ -288,23 +323,19 @@ void XVideoWidget::paintGL()
             vf->pitch_y_, vf->pitch_uv_,
             vf->width_, vf->height_
         );
-        if (ok) {
-            qDebug() << "[ZeroCopy] CUDA→GL uploaded OK"
-                     << vf->width_ << "x" << vf->height_;
-        } else {
-            qWarning() << "[ZeroCopy] CUDA→GL upload FAILED, dropping frame";
+        if (!ok) {
+            // 静默回退到 CPU 路径
             glClear(GL_COLOR_BUFFER_BIT);
             return;
         }
 
     // ========================================================
-    // CPU 回退路径：glTexImage2D 上传 YUV420P 软件帧
+    // CPU 回退路径：glTexSubImage2D 更新 YUV420P 软件帧（避免每帧分配 GPU 内存）
     // ========================================================
     } else if (vf->frame_) {
         AVFrame *avframe = vf->frame_;
         if (avframe->format != AV_PIX_FMT_YUV420P &&
             avframe->format != AV_PIX_FMT_YUVJ420P) {
-            qWarning() << "paintGL: expected YUV420P/J420P, got" << avframe->format;
             glClear(GL_COLOR_BUFFER_BIT);
             return;
         }
@@ -315,12 +346,10 @@ void XVideoWidget::paintGL()
         // Y plane
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tex_y_);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, avframe->linesize[0]);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RED,
-                     avframe->width, avframe->height, 0,
-                     GL_RED, GL_UNSIGNED_BYTE, avframe->data[0]);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                        avframe->width, avframe->height,
+                        GL_RED, GL_UNSIGNED_BYTE, avframe->data[0]);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glUniform1i(uni_tex_y_, 0);
 
@@ -330,24 +359,20 @@ void XVideoWidget::paintGL()
         // U plane
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, tex_u_);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, avframe->linesize[1]);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RED,
-                     cw, ch, 0,
-                     GL_RED, GL_UNSIGNED_BYTE, avframe->data[1]);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                        cw, ch,
+                        GL_RED, GL_UNSIGNED_BYTE, avframe->data[1]);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glUniform1i(uni_tex_u_, 1);
 
         // V plane
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_2D, tex_v_);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, avframe->linesize[2]);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RED,
-                     cw, ch, 0,
-                     GL_RED, GL_UNSIGNED_BYTE, avframe->data[2]);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                        cw, ch,
+                        GL_RED, GL_UNSIGNED_BYTE, avframe->data[2]);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glUniform1i(uni_tex_v_, 2);
     } else {

@@ -1,77 +1,167 @@
-音视频同步
-    1. 视频同步音频
-    2. 音频同步视频
-    3. 参考时钟同步
+# SimplePlayer - 轻量级 FFmpeg 视频播放器
 
+基于 FFmpeg + Qt6 的跨平台视频播放器，支持 CUDA 硬件加速（可选）。
 
-音频所需的精度更大，间隔更易被感知。所以音频同步更合适。
+## 项目架构
 
-**线程退出**
-生产消费模型一端停止另一端休眠等待时，并不能知道另一端退出而去醒来检查退出条件，需要主动唤醒去检查退出条件。
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                         Widget (UI层)                           │
+│  - 打开文件 / 暂停播放 / 进度条拖动 / 双击全屏                    │
+└─────────────────────────┬───────────────────────────────────────┘
+                          │
+┌─────────────────────────▼───────────────────────────────────────┐
+│                     XDemuxThread (解封装线程)                     │
+│  - 读取媒体文件，分离视频/音频 packet                              │
+│  - 管理 XVideoThread 和 XAudioThread                             │
+│  - Seek 跳转                                                    │
+└──────┬──────────────────────────────┬─────────────────────────────┘
+       │                              │
+┌──────▼──────────────────────────────▼─────────────────────────────┐
+│                   XVideoThread (视频解码线程)                      │
+│  - 解码视频帧                                                     │
+│  - 音视频同步 (pts 比较)                                          │
+│  - 支持 CUDA 零拷贝路径 (cuvid → CUDA VRAM → OpenGL)             │
+│  - CPU 回退路径 (软解 → CPU upload)                              │
+└────────────────────────────┬──────────────────────────────────────┘
+                           │
+┌──────────────────────────▼──────────────────────────────────────┐
+│                   XAudioThread (音频播放线程)                     │
+│  - 解码音频帧                                                     │
+│  - 音频重采样 (XResample)                                        │
+│  - Qt AudioOutput 播放                                           │
+│  - 音频时钟作为主时钟                                             │
+└─────────────────────────────────────────────────────────────────┘
+```
 
+## 核心模块
 
-**sleep太多**
+| 文件 | 职责 |
+|------|------|
+| `XDecode.cpp/h` | 视频解码器封装，支持 CUDA 硬解和软解自动回退 |
+| `XDecodeCuda.cpp/h` | CUDA 解码扩展，零拷贝路径提取 cuvid 显存指针 |
+| `XVideoFrame.cpp/h` | 帧数据封装，支持 CUDA 和 CPU 两种模式 |
+| `XVideoWidget.cpp/h` | Qt OpenGL 渲染，支持 CUDA-OpenGL 互操作上传 |
+| `XCudaGL.h` | CUDA/OpenGL 零拷贝互操作封装 |
+| `XDemux.cpp/h` | FFmpeg 解封装，读取音视频流 |
+| `XResample.cpp/h` | 音频重采样，转换为 Int16 S16 |
+| `XAudioPlay.cpp/h` | Qt 音频播放封装 |
+| `MPMCQueue.h` | 无锁多生产者多消费者队列 |
 
-**锁太多，不够原子化**
+## 编译依赖
 
-**头一次实战中遇到死锁问题**
+- **Qt6** (>= 6.0) + QtOpenGLWidgets + QtMultimedia
+- **FFmpeg** (>= 8.0) - avcodec, avformat, avutil, swscale, swresample
+- **CUDA Toolkit** (可选) - 如需启用 CUDA 硬解
 
-不是问AI还真找不出来，多线程bug出现很随机。
+## 编译说明
 
-在XVideoThread和XAudioThread的run()方法中，有以下操作顺序：
+### 1. 配置 FFmpeg 路径
 
-首先获取XDecodeThread的mtx_锁（通过Pop()方法）
-然后调用decode_->Send()或decode_->Recv()，这会获取XDecode的mtx_锁
-而在Clear()方法中，操作顺序是相反的：
+编辑 `CMakeLists.txt` 中的路径：
 
-首先获取XDecodeThread的mtx_锁
-然后调用decode_->Clear()，这需要获取XDecode的mtx_锁
-这就可能造成死锁：
+```cmake
+set(FFMPEG_ROOT_DIR "D:/ffmpeg8.01/ffmpeg-8.0.1-full_build-shared")
+```
 
-run()方法获取了XDecodeThread的mtx_锁，等待XDecode的mtx_锁
-Clear()方法获取了XDecode的mtx_锁，等待XDecodeThread的mtx_锁
-解决方法是修改Clear()方法，避免在持有XDecodeThread的mtx_锁时去获取XDecode的mtx_锁：
+### 2. 编译
 
-主要需要锁的地方是访问自身管理的对象指针时，防止被删除后访问造成的非法访问。如果可以用智能指针代替或许可以免锁
+```bash
+cd build
+cmake ..
+cmake --build . --config Debug
+```
 
-多线程中，由于访问顺序不确定，死锁问题更加常见。
-所以尽量避免一个线程可以持有**两个或以上**的锁，线程间使用消息传递机制而不是对共有对象进行锁操作来传递消息。
+### 3. 运行
 
-职责不明确和不使用消息传递导致对象被多个线程操作而多锁
+```bash
+./Debug/xplay.exe
+```
 
-## 缺点
+## CUDA 加速 (可选)
 
-1. 一个线程负责太多，没有缓冲，可能阻塞
+当前版本 **默认禁用 CUDA**，使用 CPU 软解 + OpenGL 渲染。
 
-解码线程和播放线程剥离。使用生产消费模型，使用无锁队列和消息队列机制，在消费后通知其去生产，生产满则休眠。避免解码阻塞影响播放。
+如需启用 CUDA 硬解，取消注释 `CMakeLists.txt` 中的：
 
-抽离同步机制，使其支持暂停播放停止。协调各线程。
+```cmake
+if(CUDA_PATH)
+    message(STATUS "CUDA Toolkit found at: ${CUDA_PATH}")
+    add_compile_definitions(USE_CUDA=1)
+    include_directories("${CUDA_PATH}/include")
+    # ...
+endif()
+```
 
+### CUDA 数据流
 
-2. 使用锁去访问对象，保证对象的线程安全，但是一个对象就一个锁，锁的颗粒度太大。频繁获取锁也会导致性能下降。
-一个线程持有多个对象和锁，可能造成**死锁**。
+```
+cuvid 解码 → CUDA VRAM (NV12)
+              ↓ 零拷贝
+         OpenGL VRAM → 显示
+```
 
-锁的颗粒度太大，造成可能一次调用会同时持有两个或多个锁。应当每个指针对象都有单个锁。
+## 注意事项
 
-使用智能指针去保证对象的线程安全。也避免锁的使用。
+### 1. 线程安全
 
-线程间对一个对象访问权的争夺，会造成**惊群**。
-将调用设为消息通知回调去执行，避免锁争夺和阻塞。
-使用**事件循环机制**和**消息机制**去接受回调并划分任务。避免一个对象被多个线程访问。
+- 所有 FFmpeg 解封装/解码操作使用 `std::mutex` 保护
+- `MPMCQueue` 提供无锁队列用于 packet/frame 传递
+- 音视频同步使用 `std::atomic<long long>` pts
 
+### 2. 内存管理
 
+- **AVPacket**: 谁 `Push` 谁负责释放（`Send` 后内部释放）
+- **AVFrame**: `XVideoFrame` 析构时自动 `av_frame_free`
+- **CUDA 显存**: 由 FFmpeg cuvid buffer pool 管理，**不要手动释放**
 
-可以在同步中接受音频消息去通知视频播放线程播放。
+### 3. 音视频同步
 
+- **音频时钟作为主时钟**
+- `XAudioThread` 通过 `ap_->GetPlayPositionMs()` 获取当前播放位置
+- `XVideoThread` 比较视频 pts 与音频 pts，超过 500ms 的帧会被丢弃
 
-## fix
+### 4. Seek 行为
 
-对线程的职责分离。某个对象只被某个线程访问，避免锁问题。
+```cpp
+Seek(pos) → 暂停 → Clear() → demux_->Seek() → 恢复播放
+```
 
-对音频解封装和视频解封装分离。可以单独播放音频项目。
+Seek 时会清空所有 packet 队列和 decode buffer。
 
-可以使用一个原子变量，对视频操作时直接使其退出资源占有，从而使外界线程马上拥有访问权。
+### 5. OpenGL 纹理格式
 
-死循环中，没有资源直接进入等待状态。
+- YUV420P (Y: width×height, U/V: width/2×height/2)
+- Shader 使用 BT.601 Full Range YUV→RGB 转换
 
-![alt text](image.png)
+### 6. 常见问题
+
+| 问题 | 解决方案 |
+|------|----------|
+| 编译错误找不到标识符 | 确认 FFmpeg 头文件路径正确 |
+| 播放卡顿 | 检查 CPU/GPU 负载，降低视频分辨率测试 |
+| Seek 后花屏 | 正常现象，解码器需要几帧重建 |
+| CUDA 初始化失败 | 检查 CUDA Toolkit 安装，当前代码可能需要更新 API |
+
+## 目录结构
+
+```
+SimplePlayer/
+├── CMakeLists.txt          # CMake 配置
+├── main.cpp                # 程序入口
+├── widget.cpp/h            # UI 主窗口
+├── XDecode.cpp/h           # 解码器基类
+├── XDecodeCuda.cpp/h       # CUDA 解码扩展
+├── XDemux.cpp/h            # 解封装
+├── XDemuxThread.cpp/h      # 解封装线程
+├── XVideoThread.cpp/h      # 视频解码线程
+├── XVideoWidget.cpp/h      # OpenGL 渲染
+├── XVideoFrame.cpp/h       # 帧数据封装
+├── XCudaGL.h               # CUDA-OpenGL 互操作
+├── XAudioThread.cpp/h      # 音频线程
+├── XAudioPlay.cpp/h        # 音频播放
+├── XResample.cpp/h         # 音频重采样
+├── MPMCQueue.h             # 无锁队列
+├── IVideoCall.h            # 视频回调接口
+└── fix_windows.h           # Windows 兼容性修复
+```

@@ -27,16 +27,19 @@ public:
     /** CUDA 零拷贝路径构造函数
      *  cuda_y / cuda_uv: FFmpeg cuvid 解码后的 CUDA device pointer（data[0]/data[1]）
      *  pitch_y / pitch_uv: FFmpeg frame->linesize[0]/linesize[1]
+     *  is_key_frame: 是否为关键帧（用于丢帧保护）
      *  sw_frame: 如果需要也可以附带一份软件帧（可为空） */
     XVideoFrame(void *cuda_y, void *cuda_uv,
                 int pitch_y, int pitch_uv,
                 int width, int height,
                 long long pts,
+                bool is_key_frame = false,
                 AVFrame *sw_frame = nullptr);
 
     ~XVideoFrame();
 
     bool is_cuda() const { return is_cuda_; }
+    bool is_keyframe() const { return is_key_frame_; }
 
     // === CUDA 路径字段 ===
     void *cuda_y_  = nullptr;  // Y plane CUDA device pointer
@@ -45,7 +48,7 @@ public:
     int   pitch_uv_ = 0;
 
     // === 软件路径字段 ===
-    AVFrame *frame_ = nullptr; // 软件 YUV420P frame（CPU 路径用，或 CUDA 路径的备
+    AVFrame *frame_ = nullptr; // 软件 YUV420P frame（CPU 路径用，或 CUDA 路径的备份）
 
     long long pts_ = 0;       // 毫秒
     int width_  = 0;
@@ -53,6 +56,7 @@ public:
 
 private:
     bool is_cuda_ = false;
+    bool is_key_frame_ = false;
 
     XVideoFrame(const XVideoFrame &) = delete;
     XVideoFrame &operator=(const XVideoFrame &) = delete;

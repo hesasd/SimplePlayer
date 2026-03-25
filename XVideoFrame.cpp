@@ -10,6 +10,7 @@ XVideoFrame::XVideoFrame(AVFrame *frame, long long pts)
     : is_cuda_(false)
     , frame_(frame)
     , pts_(pts)
+    , is_key_frame_(frame ? (frame->flags & AV_FRAME_FLAG_KEY) != 0 : false)
 {
     if (frame_) {
         width_  = frame->width;
@@ -21,6 +22,7 @@ XVideoFrame::XVideoFrame(void *cuda_y, void *cuda_uv,
                          int pitch_y, int pitch_uv,
                          int width, int height,
                          long long pts,
+                         bool is_key_frame,
                          AVFrame *sw_frame)
     : is_cuda_(true)
     , cuda_y_(cuda_y)
@@ -31,6 +33,7 @@ XVideoFrame::XVideoFrame(void *cuda_y, void *cuda_uv,
     , pts_(pts)
     , width_(width)
     , height_(height)
+    , is_key_frame_(is_key_frame)
 {
 }
 

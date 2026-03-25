@@ -6,6 +6,7 @@
 #include <iostream>
 #include <mutex>
 #include <QElapsedTimer>
+#include <algorithm>
 
 extern "C"{
     #include "libavcodec/avcodec.h"
@@ -23,6 +24,7 @@ extern "C"{
 XVideoThread::XVideoThread()
 {
     frame_timer_.restart();
+    render_fps_timer_.restart();
 }
 
 XVideoThread::~XVideoThread()
@@ -35,6 +37,43 @@ XVideoThread::~XVideoThread()
         // 此处提前置空避免 double-delete
         decode_cuda_ = nullptr;
     }
+}
+
+// 根据渲染 FPS 动态计算丢帧阈值
+// FPS 越低，阈值越紧（更积极丢帧）
+int XVideoThread::calcDropThreshold()
+{
+    // 基础阈值
+    const int base_threshold = 200;
+    const int min_threshold = 80;   // 最低阈值，防止过度丢帧
+    const int max_threshold = 400;  // 最高阈值
+
+    // 假设目标帧率 30fps，每帧约 33ms
+    const double target_fps = 30.0;
+    double fps = current_fps_.load();
+
+    if (fps <= 0 || fps > target_fps * 2) {
+        // 正常或超频：使用基础阈值
+        return base_threshold;
+    }
+
+    // FPS 越低，阈值越紧（更激进丢帧）
+    // 例如：fps=15 时，ratio=2，threshold=100
+    double ratio = target_fps / fps;
+    int threshold = static_cast<int>(base_threshold / ratio);
+    threshold = std::clamp(threshold, min_threshold, max_threshold);
+
+    return threshold;
+}
+
+// 检查是否可以丢帧（考虑关键帧保护）
+bool canDropFrame(XVideoFrame *vf, int threshold_ms)
+{
+    // 关键帧（I 帧/IDR）不丢弃，防止画面长时间卡顿
+    if (vf && vf->is_keyframe()) {
+        return false;
+    }
+    return true;
 }
 
 void XVideoThread::run()
@@ -63,6 +102,9 @@ void XVideoThread::run()
             continue;
         }
 
+        // 动态计算丢帧阈值
+        int drop_threshold = calcDropThreshold();
+
         // One send, multiple recv
         while(!isExit_){
             if(isPause_){
@@ -76,28 +118,30 @@ void XVideoThread::run()
             if (decode_cuda_) {
                 XVideoFrame *vf = decode_cuda_->RecvCuda();
                 if (vf) {
-                    // FPS 统计
+                    // FPS 统计（每 30 帧打印一次）
                     static int frame_count = 0;
                     static qint64 last_fps_time = 0;
                     frame_count++;
                     qint64 elapsed = frame_timer_.elapsed();
-                    if (elapsed - last_fps_time >= 1000) {
+                    if (frame_count >= 30) {
                         double fps = frame_count * 1000.0 / (elapsed - last_fps_time);
-                        qDebug() << "[Decode FPS]" << fps << "  frames:" << frame_count
-                                 << (vf->is_cuda() ? "[CUDA ZeroCopy]" : "[CPU]");
+                        qDebug() << "[Decode FPS]" << fps << "frames:" << frame_count;
                         frame_count = 0;
                         last_fps_time = elapsed;
                     }
 
-                    // 音频同步
+                    // 音频同步 + 动态阈值 + 关键帧保护
                     long long syn = synpts_.load();
                     if (syn > 0) {
                         long long diff = decode_cuda_->pts_ - syn;
-                        if (diff < -500) {
+                        if (diff < -drop_threshold && canDropFrame(vf, drop_threshold)) {
                             delete vf;
                             continue;
                         }
                     }
+
+                    // 渲染后更新 FPS
+                    rendered_frames_.fetch_add(1);
 
                     if (vf->is_cuda()) {
                         // 零拷贝路径：直接推送 CUDA XVideoFrame
@@ -121,28 +165,43 @@ void XVideoThread::run()
             AVFrame *frame = decode_->Recv();
             if(!frame) break;
 
+            // FPS 统计（每 30 帧打印一次）
             static int frame_count = 0;
             static qint64 last_fps_time = 0;
             frame_count++;
             qint64 elapsed = frame_timer_.elapsed();
-            if (elapsed - last_fps_time >= 1000) {
+            if (frame_count >= 30) {
                 double fps = frame_count * 1000.0 / (elapsed - last_fps_time);
-                qDebug() << "[Decode FPS]" << fps << "  frames:" << frame_count
-                         << "[CPU]";
+                qDebug() << "[Decode FPS]" << fps << "frames:" << frame_count;
                 frame_count = 0;
                 last_fps_time = elapsed;
             }
 
+            // 音频同步 + 动态阈值
             long long syn = synpts_.load();
             if (syn > 0) {
                 long long diff = decode_->pts_ - syn;
-                if (diff < -500) {
+                // CPU 路径无法直接检查关键帧，使用 pts 差值判断
+                if (diff < -drop_threshold) {
                     av_frame_free(&frame);
                     continue;
                 }
             }
 
+            // 渲染后更新 FPS
+            rendered_frames_.fetch_add(1);
+
             call_->Repaint(frame);
+        }
+
+        // 更新渲染 FPS（每 1 秒）
+        qint64 render_elapsed = render_fps_timer_.elapsed();
+        if (render_elapsed >= 1000) {
+            int frames = rendered_frames_.load();
+            double fps = frames * 1000.0 / render_elapsed;
+            current_fps_.store(fps);
+            rendered_frames_.store(0);
+            render_fps_timer_.restart();
         }
     }
 }

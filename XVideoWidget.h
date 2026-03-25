@@ -66,4 +66,7 @@ private:
     int render_frame_count_ = 0;
 
     std::mutex mtx_;
+
+    // 初始化纹理存储（glTexImage2D 一次性分配）
+    void initTextures();
 };

@@ -41,7 +41,9 @@ XVideoFrame* XDecodeCuda::RecvCuda()
         if (frame->pts != AV_NOPTS_VALUE) {
             pts = av_rescale_q(frame->pts, GetTimeBase(), {1, AV_TIME_BASE});
         }
+        bool is_key = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
         XVideoFrame *vf = new XVideoFrame(frame, pts);
+        (void)is_key; // 已在构造函数中自动设置
         return vf;
     }
 
@@ -69,12 +71,16 @@ XVideoFrame* XDecodeCuda::RecvCuda()
         pts_ = av_rescale_q(frame->pts, GetTimeBase(), {1, AV_TIME_BASE});
     }
 
+    // 记录关键帧标记
+    bool is_key = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
+
     // 创建 CUDA XVideoFrame（不持有 AVFrame，cuvid 内部管理显存）
     XVideoFrame *vf = new XVideoFrame(
         cuda_y, cuda_uv,
         pitch_y, pitch_uv,
         w, h,
         pts_,
+        is_key,
         nullptr // CUDA 路径不需要软件帧
     );
 
